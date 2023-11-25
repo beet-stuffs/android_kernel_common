@@ -13,6 +13,7 @@
 struct sugov_tunables {
 	struct gov_attr_set	attr_set;
 	unsigned int		rate_limit_us;
+	unsigned int		down_step_pct;
 };
 
 struct sugov_policy {
@@ -215,6 +216,7 @@ static unsigned int get_next_freq(struct sugov_policy *sg_policy,
 {
 	struct cpufreq_policy *policy = sg_policy->policy;
 	unsigned int freq;
+	unsigned int idx, l_freq, h_freq;
 	unsigned long next_freq = 0;
 
 	freq = get_capacity_ref_freq(policy);
@@ -229,7 +231,32 @@ static unsigned int get_next_freq(struct sugov_policy *sg_policy,
 		return sg_policy->next_freq;
 
 	sg_policy->cached_raw_freq = freq;
-	return cpufreq_driver_resolve_freq(policy, freq);
+	l_freq = cpufreq_driver_resolve_freq(policy, freq);
+	if (!policy->freq_table)
+		return l_freq;
+
+	idx = cpufreq_frequency_table_target(policy, freq, CPUFREQ_RELATION_H);
+	h_freq = policy->freq_table[idx].frequency;
+	h_freq = clamp(h_freq, policy->min, policy->max);
+	if (l_freq <= h_freq || l_freq == policy->min)
+		return l_freq;
+
+	/*
+	 * Use the frequency step below if the calculated frequency is less than
+	 * down_step_pct (default 20%) of the way to the next step up.
+	 * down_step_pct = 0 disables this.
+	 */
+	if (mult_frac(100, freq - h_freq, l_freq - h_freq) <
+	    READ_ONCE(sg_policy->tunables->down_step_pct)) {
+		/* Keep the index cached by the resolve call in sync for drivers using it */
+		if (policy->freq_table[idx].frequency == h_freq) {
+			policy->cached_resolved_idx = idx;
+			policy->cached_target_freq = h_freq;
+		}
+		return h_freq;
+	}
+
+	return l_freq;
 }
 
 unsigned long sugov_effective_cpu_perf(int cpu, unsigned long actual,
@@ -637,8 +664,31 @@ rate_limit_us_store(struct gov_attr_set *attr_set, const char *buf, size_t count
 
 static struct governor_attr rate_limit_us = __ATTR_RW(rate_limit_us);
 
+static ssize_t down_step_pct_show(struct gov_attr_set *attr_set, char *buf)
+{
+	struct sugov_tunables *tunables = to_sugov_tunables(attr_set);
+
+	return sprintf(buf, "%u\n", tunables->down_step_pct);
+}
+
+static ssize_t
+down_step_pct_store(struct gov_attr_set *attr_set, const char *buf, size_t count)
+{
+	struct sugov_tunables *tunables = to_sugov_tunables(attr_set);
+	unsigned int val;
+
+	if (kstrtouint(buf, 10, &val) || val > 100)
+		return -EINVAL;
+
+	WRITE_ONCE(tunables->down_step_pct, val);
+	return count;
+}
+
+static struct governor_attr down_step_pct = __ATTR_RW(down_step_pct);
+
 static struct attribute *sugov_attrs[] = {
 	&rate_limit_us.attr,
+	&down_step_pct.attr,
 	NULL
 };
 ATTRIBUTE_GROUPS(sugov);
@@ -827,6 +877,7 @@ static int sugov_init(struct cpufreq_policy *policy)
 	}
 
 	tunables->rate_limit_us = cpufreq_policy_transition_delay_us(policy);
+	tunables->down_step_pct = 20;
 
 	policy->governor_data = sg_policy;
 	sg_policy->tunables = tunables;
