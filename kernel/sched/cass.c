@@ -78,18 +78,16 @@ void cass_cpu_util(struct cass_cpu_cand *c, int this_cpu, bool sync)
 }
 
 /*
- * Returns true if @c is a CPU with the maximum possible original capacity and
- * there's only one such CPU in the system (i.e., if @c is the prime CPU).
+ * Returns true if @c is one of the highest-capacity CPUs on an asymmetric
+ * system whose smallest CPU (CPU0 on arm64) has a lower capacity. These CPUs
+ * are the least energy efficient, so they are only used when a task doesn't
+ * fit elsewhere or the other CPUs are overloaded.
  */
 static __always_inline
 bool cass_prime_cpu(const struct cass_cpu_cand *c)
 {
-	/*
-	 * On arm64, the prime CPU is always the last CPU. If it doesn't have
-	 * the same original capacity as the prior CPU, then it is prime.
-	 */
-	return c->cpu == nr_cpu_ids - 1 &&
-	       arch_scale_cpu_capacity(nr_cpu_ids - 2) != SCHED_CAPACITY_SCALE;
+	return c->cap_orig == SCHED_CAPACITY_SCALE &&
+	       arch_scale_cpu_capacity(0) != SCHED_CAPACITY_SCALE;
 }
 
 /* Returns true if @a is a better CPU than @b */
@@ -117,7 +115,7 @@ bool cass_cpu_better(const struct cass_cpu_cand *a,
 		     fits_capacity(p_util, b->cap_max)))
 		goto done;
 
-	/* Prefer the CPU that isn't the single fastest one in the system */
+	/* Prefer the CPU that isn't one of the fastest ones in the system */
 	if (cass_cmp(cass_prime_cpu(b), cass_prime_cpu(a)))
 		goto done;
 
@@ -213,7 +211,7 @@ static int cass_best_cpu(struct task_struct *p, int prev_cpu, bool sync, bool rt
 			 * A non-idle candidate may be better for energy
 			 * efficiency when @p is uclamp boosted above @curr's
 			 * minimum capacity, or when the only idle candidate
-			 * found so far is the prime CPU. Otherwise, prefer idle
+			 * found so far is a prime CPU. Otherwise, prefer idle
 			 * candidates.
 			 */
 			if (!has_idle &&
