@@ -25,6 +25,8 @@
  * satisfy the overall load at any given moment.
  */
 
+DEFINE_STATIC_KEY_TRUE(sched_cass_key);
+
 struct cass_cpu_cand {
 	int cpu;
 	unsigned int exit_lat;
@@ -152,6 +154,8 @@ bool cass_cpu_better(const struct cass_cpu_cand *a,
 done:
 	/* @a is a better CPU than @b if @res is positive */
 	return res > 0;
+#undef cass_cmp
+#undef cass_eq
 }
 
 static int cass_best_cpu(struct task_struct *p, int prev_cpu, bool sync, bool rt)
@@ -319,13 +323,51 @@ static int cass_select_task_rq(struct task_struct *p, int prev_cpu,
 	return cass_best_cpu(p, prev_cpu, sync, rt);
 }
 
-static int cass_select_task_rq_fair(struct task_struct *p, int prev_cpu,
-				    int wake_flags)
-{
-	return cass_select_task_rq(p, prev_cpu, wake_flags, false);
-}
-
 int cass_select_task_rq_rt(struct task_struct *p, int prev_cpu, int wake_flags)
 {
 	return cass_select_task_rq(p, prev_cpu, wake_flags, true);
 }
+
+/*
+ * /proc/sys/kernel/sched_cass: 1 = CASS picks the runqueue for CFS and RT
+ * wakeups (default), 0 = the stock EAS/fair and RT paths are used.
+ */
+static DEFINE_MUTEX(sched_cass_mutex);
+static unsigned int sysctl_sched_cass = 1;
+
+static int sched_cass_handler(const struct ctl_table *table, int write,
+			      void *buffer, size_t *lenp, loff_t *ppos)
+{
+	int ret;
+
+	mutex_lock(&sched_cass_mutex);
+	ret = proc_douintvec_minmax(table, write, buffer, lenp, ppos);
+	if (!ret && write) {
+		if (sysctl_sched_cass)
+			static_branch_enable(&sched_cass_key);
+		else
+			static_branch_disable(&sched_cass_key);
+	}
+	mutex_unlock(&sched_cass_mutex);
+
+	return ret;
+}
+
+static struct ctl_table sched_cass_sysctls[] = {
+	{
+		.procname	= "sched_cass",
+		.data		= &sysctl_sched_cass,
+		.maxlen		= sizeof(unsigned int),
+		.mode		= 0644,
+		.proc_handler	= sched_cass_handler,
+		.extra1		= SYSCTL_ZERO,
+		.extra2		= SYSCTL_ONE,
+	},
+};
+
+static int __init sched_cass_sysctl_init(void)
+{
+	register_sysctl_init("kernel", sched_cass_sysctls);
+	return 0;
+}
+late_initcall(sched_cass_sysctl_init);

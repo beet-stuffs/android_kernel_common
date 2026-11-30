@@ -3065,6 +3065,20 @@ static inline int hrtick_enabled(struct rq *rq)
 static __always_inline void arch_scale_freq_tick(void) { }
 #endif
 
+#ifdef CONFIG_SCHED_CASS
+DECLARE_STATIC_KEY_TRUE(sched_cass_key);
+static __always_inline bool sched_cass_enabled(void)
+{
+	return static_branch_likely(&sched_cass_key);
+}
+int cass_select_task_rq_rt(struct task_struct *p, int prev_cpu, int wake_flags);
+#else
+static __always_inline bool sched_cass_enabled(void)
+{
+	return false;
+}
+#endif
+
 #ifndef arch_scale_min_freq_capacity
 static __always_inline
 unsigned long arch_scale_min_freq_capacity(int cpu)

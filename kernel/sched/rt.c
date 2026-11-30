@@ -1617,6 +1617,11 @@ select_task_rq_rt(struct task_struct *p, int cpu, int flags)
 	if (target_cpu >= 0)
 		return target_cpu;
 
+#ifdef CONFIG_SCHED_CASS
+	if (sched_cass_enabled())
+		return cass_select_task_rq_rt(p, cpu, flags);
+#endif
+
 	/* For anything but wake ups, just return the task_cpu */
 	if (!(flags & (WF_TTWU | WF_FORK)))
 		goto out;
@@ -2819,7 +2824,6 @@ static int task_is_throttled_rt(struct task_struct *p, int cpu)
 }
 #endif
 
-#include "cass_rt.h"
 DEFINE_SCHED_CLASS(rt) = {
 
 	.enqueue_task		= enqueue_task_rt,
