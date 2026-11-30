@@ -8905,6 +8905,10 @@ unlock:
 	return target;
 }
 
+#ifdef CONFIG_SCHED_CASS
+#include "cass.c"
+#endif /* CONFIG_SCHED_CASS */
+
 /*
  * select_task_rq_fair: Select target runqueue for the waking task in domains
  * that have the relevant SD flag set. In practice, this is SD_BALANCE_WAKE,
@@ -8934,6 +8938,16 @@ select_task_rq_fair(struct task_struct *p, int prev_cpu, int wake_flags)
 			wake_flags, &target_cpu);
 	if (target_cpu >= 0)
 		return target_cpu;
+
+#ifdef CONFIG_SCHED_CASS
+	if (sched_cass_enabled()) {
+		lockdep_assert_held(&p->pi_lock);
+		if ((wake_flags & WF_TTWU) && (wake_flags & WF_CURRENT_CPU) &&
+		    cpumask_test_cpu(cpu, p->cpus_ptr))
+			return cpu;
+		return cass_select_task_rq(p, prev_cpu, wake_flags, false);
+	}
+#endif
 
 	/*
 	 * required for stable ->cpus_allowed
@@ -10847,6 +10861,18 @@ static bool update_sd_pick_busiest(struct lb_env *env,
 	     sds->local_stat.group_type != group_has_spare))
 		return false;
 
+	/*
+	 * Candidate sg has no more than one task per CPU and has higher
+	 * per-CPU capacity. Migrating tasks to less capable CPUs may harm
+	 * throughput. Maximize throughput, power/energy consequences are not
+	 * considered.
+	 */
+	if (!sched_cass_enabled() &&
+	    (env->sd->flags & SD_ASYM_CPUCAPACITY) &&
+	    (sgs->group_type <= group_fully_busy) &&
+	    (capacity_greater(sg->sgc->min_capacity, capacity_of(env->dst_cpu))))
+		return false;
+
 	if (sgs->group_type > busiest->group_type)
 		return true;
 
@@ -11329,7 +11355,7 @@ static void update_idle_cpu_scan(struct lb_env *env,
 	u64 x, y, tmp;
 
 	/* CASS doesn't use this, so this can be skipped as an optimization */
-	if (IS_ENABLED(CONFIG_SCHED_CASS))
+	if (sched_cass_enabled())
 		return;
 
 	/*
@@ -12003,11 +12029,26 @@ imbalanced_active_balance(struct lb_env *env)
 
 static int need_active_balance(struct lb_env *env)
 {
+	struct sched_domain *sd = env->sd;
+
 	if (asym_active_balance(env))
 		return 1;
 
 	if (imbalanced_active_balance(env))
 		return 1;
+
+	/*
+	 * The dst_cpu is idle and the src_cpu CPU has only 1 CFS task.
+	 * It's worth migrating the task if the src_cpu's capacity is reduced
+	 * because of other sched_class or IRQs if more capacity stays
+	 * available on dst_cpu.
+	 */
+	if (!sched_cass_enabled() && env->idle &&
+	    (env->src_rq->cfs.h_nr_queued == 1)) {
+		if ((check_cpu_capacity(env->src_rq, sd)) &&
+		    (capacity_of(env->src_cpu)*sd->imbalance_pct < capacity_of(env->dst_cpu)*100))
+			return 1;
+	}
 
 	if (env->migration_type == migrate_misfit)
 		return 1;
@@ -12760,6 +12801,19 @@ static void nohz_balancer_kick(struct rq *rq)
 
 	rcu_read_lock();
 
+	sd = rcu_dereference(rq->sd);
+	if (sd) {
+		/*
+		 * If there's a runnable CFS task and the current CPU has reduced
+		 * capacity, kick the ILB to see if there's a better CPU to run on:
+		 */
+		if (!sched_cass_enabled() &&
+		    rq->cfs.h_nr_queued >= 1 && check_cpu_capacity(rq, sd)) {
+			flags = NOHZ_STATS_KICK | NOHZ_BALANCE_KICK;
+			goto unlock;
+		}
+	}
+
 	sd = rcu_dereference(per_cpu(sd_asym_packing, cpu));
 	if (sd) {
 		/*
@@ -12990,7 +13044,12 @@ static void _nohz_idle_balance(struct rq *this_rq, unsigned int flags)
 	 */
 	smp_mb();
 
-	for_each_cpu(balance_cpu, nohz.idle_cpus_mask) {
+	/*
+	 * Start with the next CPU after this_cpu so we will end with this_cpu and let a
+	 * chance for other idle cpu to pull load.
+	 */
+	for_each_cpu_wrap(balance_cpu,  nohz.idle_cpus_mask,
+			  sched_cass_enabled() ? 0 : this_cpu+1) {
 		if (!idle_cpu(balance_cpu))
 			continue;
 
@@ -13995,17 +14054,6 @@ static unsigned int get_rr_interval_fair(struct rq *rq, struct task_struct *task
 
 	return rr_interval;
 }
-
-#ifdef CONFIG_SCHED_CASS
-#include "cass.c"
-
-/* Use CASS. A dummy wrapper ensures the replaced function is still "used". */
-static inline void *select_task_rq_fair_dummy(void)
-{
-	return (void *)select_task_rq_fair;
-}
-#define select_task_rq_fair cass_select_task_rq_fair
-#endif /* CONFIG_SCHED_CASS */
 
 /*
  * All the scheduling class methods:
