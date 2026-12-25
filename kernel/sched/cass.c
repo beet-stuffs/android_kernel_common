@@ -196,7 +196,9 @@ static int cass_best_cpu(struct task_struct *p, int prev_cpu, bool sync, bool rt
 
 		/* Get the _current_, throttled maximum capacity of this CPU */
 		curr->cap_max = curr->cap_orig -
-				min_t(unsigned long, hw_load_avg(rq),
+				min_t(unsigned long,
+				      max(hw_load_avg(rq),
+					  cpufreq_get_pressure(cpu)),
 				      curr->cap_orig - 1);
 
 		/* Prefer the CPU that more closely meets the uclamp minimum */
